@@ -52,6 +52,9 @@ Genererer:
 - Oppsummeringsrapport med vurderinger i konsollen
 - `audit-report.json` i gjeldende mappe
 
+En prikk eller hake vises når hele repoet er ferdig. Under sjekkingen vises en
+status hvert 10. sekund med aktive repoer, sjekk eller fase, hvor lenge fasen
+har pågått, og om det er utestående Bitbucket-kall. URL-er og tokens logges ikke i statusen.
 
 ## Eksempel på utskrift
 
@@ -142,6 +145,14 @@ Det er alt. Resten av systemet plukker opp sjekken automatisk.
 | `npm-audit` | npm Audit | Sjekker om `npm audit` kjøres i CI/CD-pipeline eller som npm-script | Fanger kjente sårbarheter i Node.js-avhengigheter direkte i pipeline. Supplerer OWASP for JavaScript-repoer. |
 | `dep-vulns` | Kjente sårbarheter (OSV) | Skanner avhengighetsfiler (`package-lock.json`, `pom.xml`, `requirements.txt`, `go.sum`) mot [OSV.dev](https://osv.dev/) API for HIGH/CRITICAL-sårbarheter | Aktiv sjekk som finner *reelle* sårbarheter — ikke bare om verktøy er konfigurert. Konfigurerbar terskel via `OSV_SEVERITY_THRESHOLD` (standard: `HIGH`). |
 | `secrets` | Hemmeligheter i kode | Sjekker om repoet inneholder filer som tyder på lekkede hemmeligheter: `.env`, `id_rsa`, `*.pem`, `*.key`, `credentials.json`, `.npmrc`, osv. | Lekkede hemmeligheter i kode er en av de vanligste og mest alvorlige sikkerhetshendelsene. Lav kompleksitet, høy gevinst. |
+
+For Maven sjekker `dep-vulns` alle moduler. Hvis en modul har en lesbar
+`mvn-dependency-list.txt` med oppløste avhengigheter, brukes den i stedet for
+modulens `pom.xml`. Generer lista med
+`mvn dependency:list -DoutputFile=mvn-dependency-list.txt -DappendOutput=false`
+og sjekk den inn. Uten lista sjekkes bare avhengigheter med versjoner som kan
+leses direkte fra POM-en eller dens lokale `<properties>`. Det dekker ikke
+transitive avhengigheter eller versjoner arvet fra en parent-POM eller BOM.
 
 ### Governance og prosess
 

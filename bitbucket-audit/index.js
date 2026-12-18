@@ -117,15 +117,50 @@ async function main() {
   );
 
   let done = 0;
+  let dotsOnLine = false;
+  const active = new Map();
+  const progress = setInterval(() => {
+    if (active.size === 0) return;
+    const now = performance.now();
+    const waiting = [...active.entries()]
+      .sort(([, a], [, b]) => a.startedAt - b.startedAt)
+      .map(([repo, { stage, startedAt, bitbucketCalls }]) => {
+        const seconds = Math.floor((now - startedAt) / 1000);
+        const calls = bitbucketCalls > 0 ? `, venter på Bitbucket (${bitbucketCalls} kall)` : "";
+        return `  ${repo}: ${stage} i ${seconds}s${calls}`;
+      });
+
+    console.log(`${dotsOnLine ? "\n" : ""}[revisjon] ${done}/${total} repoer ferdige, ${active.size} aktive:\n${waiting.join("\n")}`);
+    dotsOnLine = false;
+  }, 10_000);
+  progress.unref();
 
   // Kjør sjekkere parallelt via pool, sjekkere sekvensielt per repo
   const repoResults = await pooledMap(allRepos, async ({ projectKey, repoSlug }) => {
     const result = { project: projectKey, repo: repoSlug, checks: {}, assessments: {}, vulnerabilities: [] };
 
+    const repo = `${projectKey}/${repoSlug}`;
+    const status = { stage: "", startedAt: performance.now(), bitbucketCalls: 0 };
+    active.set(repo, status);
+    function startStage(stage) {
+      status.stage = stage;
+      status.startedAt = performance.now();
+    }
+
+    async function repoRequest(apiPath) {
+      status.bitbucketCalls++;
+      try {
+        return await request(apiPath);
+      } finally {
+        status.bitbucketCalls--;
+      }
+    }
+
     // Kjør alle sjekker først
     for (const chk of checks) {
+      startStage(`sjekk ${chk.id}`);
       try {
-        result.checks[chk.id] = await chk.run(projectKey, repoSlug, request);
+        result.checks[chk.id] = await chk.run(projectKey, repoSlug, repoRequest);
       } catch {
         result.checks[chk.id] = false;
       }
@@ -134,8 +169,9 @@ async function main() {
     // Kjør vurderinger med tilgang til alle sjekkresultater (muliggjør kryssreferanser)
     for (const chk of checks) {
       if (result.checks[chk.id] === false && typeof chk.assess === "function") {
+        startStage(`vurdering av ${chk.id}`);
         try {
-          result.assessments[chk.id] = await chk.assess(projectKey, repoSlug, request, result);
+          result.assessments[chk.id] = await chk.assess(projectKey, repoSlug, repoRequest, result);
         } catch {
           result.assessments[chk.id] = "Kunne ikke vurdere.";
         }
@@ -145,8 +181,9 @@ async function main() {
     // Hent detaljer for bestått sjekker som støtter det (f.eks. hvilke lintere er i bruk)
     for (const chk of checks) {
       if (result.checks[chk.id] === true && typeof chk.details === "function") {
+        startStage(`detaljer for ${chk.id}`);
         try {
-          const text = await chk.details(projectKey, repoSlug, request);
+          const text = await chk.details(projectKey, repoSlug, repoRequest);
           if (text) result.assessments[chk.id] = text;
         } catch {
           // Ignorer feil — detaljer er valgfrie
@@ -157,8 +194,9 @@ async function main() {
     // Hent detaljert sårbarhetsinformasjon fra sjekker som støtter det
     for (const chk of checks) {
       if (typeof chk.collectVulnerabilities === "function") {
+        startStage(`sårbarhetsdetaljer for ${chk.id}`);
         try {
-          const vulns = await chk.collectVulnerabilities(projectKey, repoSlug, request);
+          const vulns = await chk.collectVulnerabilities(projectKey, repoSlug, repoRequest);
           if (vulns.length > 0) {
             result.vulnerabilities.push(...vulns);
           }
@@ -168,14 +206,18 @@ async function main() {
       }
     }
 
+    active.delete(repo);
     done++;
     const allPassed = checks.every((c) => result.checks[c.id] !== false);
     process.stdout.write(allPassed ? "✓" : ".");
     if (done % 40 === 0 || done === total) {
       process.stdout.write(`  [${done}/${total}]\n`);
+      dotsOnLine = false;
+    } else {
+      dotsOnLine = true;
     }
     return result;
-  }, config.CONCURRENCY);
+  }, config.CONCURRENCY).finally(() => clearInterval(progress));
 
   // Bygg og skriv rapport
   const report = buildReport(repoResults, checks);

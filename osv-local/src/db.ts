@@ -85,6 +85,12 @@ function initSchema(db: SqlJsDatabase): void {
       ON vulns(ecosystem, package_name);
   `);
 
+  // Uten denne blir hver DELETE ved delta-synk en full tabellskanning
+  db.run(`
+    CREATE INDEX IF NOT EXISTS idx_id
+      ON vulns(id);
+  `);
+
   db.run(`
     CREATE TABLE IF NOT EXISTS sync_state (
       ecosystem      TEXT PRIMARY KEY,
@@ -126,12 +132,6 @@ export async function getVulnCountForEcosystem(ecosystem: string): Promise<numbe
   const row = stmt.getAsObject();
   stmt.free();
   return (row.cnt as number) ?? 0;
-}
-
-/** Sletter alle vulns-rader for et gitt økosystem (brukes før full synk). */
-export async function deleteVulnsForEcosystem(ecosystem: string): Promise<void> {
-  const db = await getDb();
-  db.run("DELETE FROM vulns WHERE ecosystem = ?", [ecosystem]);
 }
 
 /** Sletter vulns-rader for en bestemt sårbarhet-ID (brukes ved delta-synk). */

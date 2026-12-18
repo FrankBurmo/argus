@@ -102,6 +102,10 @@ async function ensureReady(ecosystems: string[]): Promise<void> {
 
 `ensureReady()` kalles automatisk fra `query()` og `queryBatch()` første gang de brukes i en prosesslevetid — én gang per CLI-kjøring, ikke per kall. Bruk en modul-nivå boolean `let ready = false` som guard.
 
+### Delta-synk: ytelse
+
+Endrede poster hentes med en kontinuerlig worker-pool (`OSV_LOCAL_DELTA_CONCURRENCY`, standard `50`) og skrives i transaksjoner på 500. Fremdrift med rate og estimert tid igjen logges hvert 5. sekund. Er flere enn `OSV_LOCAL_DELTA_MAX` (standard `20000`) poster endret, kjøres full synk via `all.zip` i stedet. Tabellen `vulns` har indeks på `id`, slik at sletting av gamle versjoner ikke krever full tabellskanning.
+
 ### Hvilke økosystemer som synkes
 
 Konfigurerbart via miljøvariabel `OSV_LOCAL_ECOSYSTEMS` (kommaseparert) eller som argument til `init()`. Standardliste:
@@ -218,9 +222,17 @@ interface OsvQueryResponse {
 
 1. Kall `ensureReady()` hvis ikke allerede gjort i denne prosesslevetiden
 2. Slå opp alle rader i `vulns` der `ecosystem` og `package_name` matcher (case-insensitive)
-3. For hver rad: sjekk om `version` faller innenfor `[introduced, fixed)` med `semver`
+3. For hver rad: sjekk versjonen mot relevante intervaller med Mavens versjonsregler for Maven, ellers med `semver`.
 4. Samle unike `id`-er som matcher
 5. Parse `raw`-feltet for de matchende id-ene og returner dem
+
+### Maven-matching
+
+For Maven er SQLite-raden et pakkeoppslag. Versjonen sammenlignes med Maven-regler
+mot `ECOSYSTEM`-intervaller og mot eksplisitte `affected.versions` i OSV-posten.
+Det bevarer blant annet fjerde versjonsledd og kvalifikatorer som `-rc1`.
+Ved første kjøring etter oppgraderingen kreves en full Maven-synk for å få med
+poster med kun eksplisitte versjoner. Andre økosystemer får ingen tvungen resynk.
 
 ### Semver-matching
 

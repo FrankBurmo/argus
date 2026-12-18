@@ -1,6 +1,7 @@
 import semver from "semver";
+import { ComparableVersion } from "maven-artifact-version";
 import { getDb } from "./db";
-import { ensureReady } from "./sync";
+import { ensureReady, type OsvObject } from "./sync";
 
 // ---------------------------------------------------------------------------
 // Interfaces — identisk med osv.dev v1/query
@@ -55,6 +56,45 @@ function isVersionAffected(
   return true;
 }
 
+function isMavenVersionAffected(
+  vuln: OsvObject,
+  name: string,
+  version: ComparableVersion
+): boolean {
+  for (const affected of vuln.affected ?? []) {
+    if (affected.package?.ecosystem !== "Maven" ||
+        affected.package.name?.toLowerCase() !== name) continue;
+    if (affected.versions?.includes(version.version)) return true;
+
+    for (const range of affected.ranges ?? []) {
+      if (range.type !== "ECOSYSTEM") continue;
+      const events = range.events ?? [];
+      const limits = events.flatMap(({ limit }) => limit === undefined ? [] : [limit]);
+      if (limits.length && !limits.some(limit =>
+        limit === "*" || version.compareTo(new ComparableVersion(limit)) < 0
+      )) continue;
+
+      const boundaries = events.flatMap(({ introduced, fixed, last_affected }) => {
+        const boundary = introduced ?? fixed ?? last_affected;
+        if (boundary === undefined) return [];
+        return [{
+          at: introduced === "0" ? null : new ComparableVersion(boundary),
+          starts: introduced !== undefined,
+          inclusiveEnd: last_affected !== undefined,
+        }];
+      }).sort((a, b) => a.at ? (b.at ? a.at.compareTo(b.at) : 1) : (b.at ? -1 : 0));
+
+      let inRange = false;
+      for (const { at, starts, inclusiveEnd } of boundaries) {
+        const order = at ? version.compareTo(at) : 1;
+        if (order > 0 || (order === 0 && !inclusiveEnd)) inRange = starts;
+      }
+      if (inRange) return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Query
 // ---------------------------------------------------------------------------
@@ -80,21 +120,32 @@ export async function query(req: OsvQueryRequest): Promise<OsvQueryResponse> {
 
   const matchedIds = new Set<string>();
   const vulns: any[] = [];
+  const mavenVersion = req.package.ecosystem.toLowerCase() === "maven"
+    ? new ComparableVersion(req.version)
+    : null;
+  const packageName = req.package.name.toLowerCase();
 
-  while (stmt.step()) {
-    const row = stmt.getAsObject() as unknown as VulnRow;
-    if (matchedIds.has(row.id)) continue;
+  try {
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as VulnRow;
+      if (matchedIds.has(row.id)) continue;
+      if (!mavenVersion && !isVersionAffected(req.version, row.introduced, row.fixed, row.last_affected)) continue;
 
-    if (isVersionAffected(req.version, row.introduced, row.fixed, row.last_affected)) {
-      matchedIds.add(row.id);
+      let vuln: OsvObject;
       try {
-        vulns.push(JSON.parse(row.raw));
-      } catch {
-        // Hopp over korrupte rader
+        vuln = JSON.parse(row.raw);
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        if (mavenVersion) console.error(`[osv-local] Maven: ugyldig JSON for ${row.id}.`);
+        continue;
       }
+      if (mavenVersion && !isMavenVersionAffected(vuln, packageName, mavenVersion)) continue;
+      matchedIds.add(row.id);
+      vulns.push(vuln);
     }
+  } finally {
+    stmt.free();
   }
-  stmt.free();
 
   return vulns.length > 0 ? { vulns } : {};
 }
