@@ -69,7 +69,7 @@ OWASP Dependency-Check 89 / 142     62.7%
 
 --- Repos med mangler og vurdering ---
 
-  PLATTFORM/atlas-worker
+  PLATTFORM/worker
     ✗ OWASP Dependency-Check: Anbefalt — har Jenkinsfile og avhengigheter (package.json), men OWASP Dependency-Check mangler i pipeline.
     ✗ Renovate Bot: Anbefalt — har avhengighetsfiler (package.json) uten automatisk oppdatering.
 
