@@ -7,8 +7,6 @@ import {
   getLastSyncedAt,
   setLastSyncedAt,
   getVulnCountForEcosystem,
-  deleteVulnsForEcosystem,
-  deleteVulnById,
   saveDb,
 } from "./db";
 
@@ -17,6 +15,11 @@ import {
 // ---------------------------------------------------------------------------
 
 const OSV_BUCKET = "https://storage.googleapis.com/osv-vulnerabilities";
+
+function syncStateKey(ecosystem: string): string {
+  // Eldre Maven-indekser mangler poster med bare eksplisitte versjoner.
+  return ecosystem === "Maven" ? "Maven:index-v2" : ecosystem;
+}
 
 const DEFAULT_ECOSYSTEMS = [
   "npm",
@@ -65,29 +68,47 @@ function log(msg: string): void {
 // HTTP-nedlasting (innebygd fetch, Node 18+)
 // ---------------------------------------------------------------------------
 
-async function downloadToFile(url: string, dest: string): Promise<void> {
-  const res = await fetch(url);
+function getIntEnv(name: string, fallback: number, min = 1): number {
+  const val = parseInt(process.env[name] ?? "", 10);
+  return isNaN(val) ? fallback : Math.max(min, val);
+}
+
+/** Tidsavbrudd per enkeltforespørsel (ms). Hindrer at én hengende request blokkerer synken. */
+const REQUEST_TIMEOUT_MS = 30_000;
+const ZIP_TIMEOUT_MS = 15 * 60_000;
+
+async function fetchOk(url: string, timeoutMs: number): Promise<Response> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} ved nedlasting av ${url}`);
   }
+  return res;
+}
+
+async function downloadToFile(url: string, dest: string): Promise<void> {
+  const res = await fetchOk(url, ZIP_TIMEOUT_MS);
   const buf = Buffer.from(await res.arrayBuffer());
   fs.writeFileSync(dest, buf);
 }
 
 async function downloadText(url: string): Promise<string> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ved nedlasting av ${url}`);
-  }
+  const res = await fetchOk(url, REQUEST_TIMEOUT_MS * 4);
   return res.text();
 }
 
 async function downloadJson(url: string): Promise<any> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ved nedlasting av ${url}`);
-  }
+  const res = await fetchOk(url, REQUEST_TIMEOUT_MS);
   return res.json();
+}
+
+function formatDuration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +119,7 @@ interface OsvEvent {
   introduced?: string;
   fixed?: string;
   last_affected?: string;
+  limit?: string;
 }
 
 interface OsvRange {
@@ -108,9 +130,10 @@ interface OsvRange {
 interface OsvAffected {
   package?: { name?: string; ecosystem?: string };
   ranges?: OsvRange[];
+  versions?: string[];
 }
 
-interface OsvObject {
+export interface OsvObject {
   id: string;
   affected?: OsvAffected[];
   [key: string]: any;
@@ -118,12 +141,21 @@ interface OsvObject {
 
 function indexOsvObject(
   db: Awaited<ReturnType<typeof getDb>>,
-  obj: OsvObject
+  obj: OsvObject,
+  onlyEcosystem?: string
 ): void {
   for (const affected of obj.affected ?? []) {
     const pkgName = affected.package?.name;
     const ecosystem = affected.package?.ecosystem;
-    if (!pkgName || !ecosystem) continue;
+    if (!pkgName || !ecosystem || (onlyEcosystem && ecosystem !== onlyEcosystem)) continue;
+
+    if (ecosystem === "Maven") {
+      if (affected.versions?.length || affected.ranges?.some(range => range.type === "ECOSYSTEM")) {
+        db.run("INSERT INTO vulns (id, ecosystem, package_name, raw) VALUES (?, ?, ?, ?)",
+          [obj.id, ecosystem, pkgName, JSON.stringify(obj)]);
+      }
+      continue;
+    }
 
     for (const range of affected.ranges ?? []) {
       if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") continue;
@@ -157,7 +189,7 @@ async function fullSync(ecosystem: string): Promise<void> {
   const url = `${OSV_BUCKET}/${encodeURIComponent(ecosystem)}/all.zip`;
 
   log(`${ecosystem}: laster ned all.zip...`);
-
+  const dlStart = Date.now();
   let retried = false;
   const attemptDownload = async () => {
     try {
@@ -177,31 +209,44 @@ async function fullSync(ecosystem: string): Promise<void> {
 
   await attemptDownload();
 
-  log(`${ecosystem}: indekserer poster...`);
+  log(
+    `${ecosystem}: all.zip lastet ned (${formatMb(fs.statSync(zipPath).size)}) ` +
+      `på ${formatDuration(Date.now() - dlStart)} — indekserer poster...`
+  );
+  const idxStart = Date.now();
 
   const db = await getDb();
   const zip = new AdmZip(zipPath);
   const entries = zip.getEntries();
-
-  // Slett eksisterende rader for dette økosystemet
-  await deleteVulnsForEcosystem(ecosystem);
+  log(`${ecosystem}: ${entries.length} filer i arkivet.`);
 
   let count = 0;
+  let invalid = 0;
+  let lastLog = Date.now();
 
   // Sett inn i én transaksjon for ytelse
   db.run("BEGIN TRANSACTION");
   try {
+    db.run("DELETE FROM vulns WHERE ecosystem = ?", [ecosystem]);
     for (const entry of entries) {
       if (entry.isDirectory || !entry.entryName.endsWith(".json")) continue;
+      let obj: OsvObject;
       try {
-        const content = entry.getData().toString("utf8");
-        const obj: OsvObject = JSON.parse(content);
-        if (obj.id) {
-          indexOsvObject(db, obj);
-          count++;
-        }
-      } catch {
-        // Hopp over ugyldige JSON-filer
+        obj = JSON.parse(entry.getData().toString("utf8"));
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        invalid++;
+        continue;
+      }
+      if (obj?.id) {
+        indexOsvObject(db, obj, ecosystem);
+        count++;
+      } else {
+        invalid++;
+      }
+      if (Date.now() - lastLog >= 5000) {
+        lastLog = Date.now();
+        log(`${ecosystem}: indeksert ${count}/${entries.length}...`);
       }
     }
     db.run("COMMIT");
@@ -210,8 +255,9 @@ async function fullSync(ecosystem: string): Promise<void> {
     throw err;
   }
 
-  await setLastSyncedAt(ecosystem, new Date().toISOString());
-  log(`${ecosystem}: indeksert ${count} poster.`);
+  if (invalid > 0) log(`${ecosystem}: hoppet over ${invalid} ugyldige OSV-poster.`);
+  await setLastSyncedAt(syncStateKey(ecosystem), new Date().toISOString());
+  log(`${ecosystem}: indeksert ${count} poster på ${formatDuration(Date.now() - idxStart)}.`);
 
   // Rydd opp zip-filen for å spare diskplass
   try {
@@ -229,15 +275,20 @@ async function deltaSync(ecosystem: string, lastSyncedAt: string): Promise<void>
   const csvUrl = `${OSV_BUCKET}/${encodeURIComponent(ecosystem)}/modified_id.csv`;
 
   log(`${ecosystem}: sjekker endringer siden ${lastSyncedAt}...`);
+  const csvStart = Date.now();
 
   let csvText: string;
   try {
     csvText = await downloadText(csvUrl);
-  } catch {
-    log(`${ecosystem}: kunne ikke hente modified_id.csv — kjører full synk i stedet.`);
+  } catch (err: any) {
+    log(`${ecosystem}: kunne ikke hente modified_id.csv (${err.message}) — kjører full synk i stedet.`);
     await fullSync(ecosystem);
     return;
   }
+  log(
+    `${ecosystem}: modified_id.csv hentet (${formatMb(Buffer.byteLength(csvText))}) ` +
+      `på ${formatDuration(Date.now() - csvStart)}.`
+  );
 
   const lastSyncDate = new Date(lastSyncedAt);
   const linesToProcess: string[] = [];
@@ -262,35 +313,40 @@ async function deltaSync(ecosystem: string, lastSyncedAt: string): Promise<void>
 
   if (linesToProcess.length === 0) {
     log(`${ecosystem}: ingen endringer — oppdaterer tidsstempel.`);
-    await setLastSyncedAt(ecosystem, new Date().toISOString());
+    await setLastSyncedAt(syncStateKey(ecosystem), new Date().toISOString());
     return;
   }
 
-  log(`${ecosystem}: oppdaterer ${linesToProcess.length} poster...`);
+  const deltaMax = getIntEnv("OSV_LOCAL_DELTA_MAX", 20_000);
+  if (linesToProcess.length > deltaMax) {
+    log(
+      `${ecosystem}: ${linesToProcess.length} endrede poster overstiger OSV_LOCAL_DELTA_MAX=${deltaMax} ` +
+        `— kjører full synk i stedet.`
+    );
+    await fullSync(ecosystem);
+    return;
+  }
+
+  const concurrency = getIntEnv("OSV_LOCAL_DELTA_CONCURRENCY", 50);
+  log(`${ecosystem}: oppdaterer ${linesToProcess.length} poster (${concurrency} parallelle nedlastinger)...`);
 
   const db = await getDb();
 
-  const CONCURRENCY = 10;
+  // Skriver i bolker for å holde transaksjonene små; sql.js er synkront, så
+  // flush() kan ikke flettes med andre workers.
+  const WRITE_BATCH = 500;
+  const pending: OsvObject[] = [];
   let updated = 0;
+  let failed = 0;
+  let done = 0;
+  let firstError: string | null = null;
 
-  // Hent og indekser endrede poster i bolker
-  for (let i = 0; i < linesToProcess.length; i += CONCURRENCY) {
-    const batch = linesToProcess.slice(i, i + CONCURRENCY);
-    const results = await Promise.allSettled(
-      batch.map(async (id) => {
-        const url = `${OSV_BUCKET}/${encodeURIComponent(ecosystem)}/${encodeURIComponent(id)}.json`;
-        return downloadJson(url) as Promise<OsvObject>;
-      })
-    );
-
+  const flush = () => {
+    if (pending.length === 0) return;
     db.run("BEGIN TRANSACTION");
     try {
-      for (const result of results) {
-        if (result.status !== "fulfilled") continue;
-        const obj = result.value;
-        if (!obj.id) continue;
-        // Slett gammel versjon og sett inn ny
-        await deleteVulnById(obj.id);
+      for (const obj of pending) {
+        db.run("DELETE FROM vulns WHERE id = ?", [obj.id]);
         indexOsvObject(db, obj);
         updated++;
       }
@@ -298,11 +354,58 @@ async function deltaSync(ecosystem: string, lastSyncedAt: string): Promise<void>
     } catch (err) {
       db.run("ROLLBACK");
       throw err;
+    } finally {
+      pending.length = 0;
     }
+  };
+
+  const start = Date.now();
+  const progress = setInterval(() => {
+    const elapsed = Date.now() - start;
+    const rate = done / (elapsed / 1000);
+    const eta = rate > 0 ? ((linesToProcess.length - done) / rate) * 1000 : 0;
+    const pct = ((done / linesToProcess.length) * 100).toFixed(1);
+    log(
+      `${ecosystem}: ${done}/${linesToProcess.length} (${pct}%) — ${rate.toFixed(0)}/s, ` +
+        `${failed} feilet, ca. ${formatDuration(eta)} igjen`
+    );
+  }, 5000);
+  progress.unref();
+
+  let next = 0;
+  const worker = async () => {
+    while (next < linesToProcess.length) {
+      const id = linesToProcess[next++];
+      const url = `${OSV_BUCKET}/${encodeURIComponent(ecosystem)}/${encodeURIComponent(id)}.json`;
+      try {
+        const obj = (await downloadJson(url)) as OsvObject;
+        if (obj.id) {
+          pending.push(obj);
+          if (pending.length >= WRITE_BATCH) flush();
+        }
+      } catch (err: any) {
+        failed++;
+        if (!firstError) firstError = `${id}: ${err.message}`;
+      }
+      done++;
+    }
+  };
+
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, linesToProcess.length) }, () => worker())
+    );
+    flush();
+  } finally {
+    clearInterval(progress);
   }
 
-  await setLastSyncedAt(ecosystem, new Date().toISOString());
-  log(`${ecosystem}: oppdatert ${updated} poster.`);
+  await setLastSyncedAt(syncStateKey(ecosystem), new Date().toISOString());
+  log(
+    `${ecosystem}: oppdatert ${updated} poster på ${formatDuration(Date.now() - start)}` +
+      (failed > 0 ? ` (${failed} feilet, første feil: ${firstError})` : "") +
+      "."
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +418,7 @@ async function getStaleEcosystems(ecosystems: string[]): Promise<string[]> {
   const stale: string[] = [];
 
   for (const eco of ecosystems) {
-    const lastSynced = await getLastSyncedAt(eco);
+    const lastSynced = await getLastSyncedAt(syncStateKey(eco));
     if (!lastSynced) {
       stale.push(eco);
       continue;
@@ -374,16 +477,19 @@ async function syncEcosystems(ecosystems: string[]): Promise<void> {
     parseInt(process.env.OSV_LOCAL_SYNC_CONCURRENCY ?? "3", 10)
   );
   log(`Synkroniserer ${ecosystems.length} økosystem(er) med maks ${concurrency} parallelt...`);
+  const syncStart = Date.now();
 
   const tasks = ecosystems.map((eco) => async () => {
-    const lastSynced = await getLastSyncedAt(eco);
-    const hasData = lastSynced && (await getVulnCountForEcosystem(eco)) > 0;
+    const lastSynced = await getLastSyncedAt(syncStateKey(eco));
+    const hasData = (await getVulnCountForEcosystem(eco)) > 0;
 
     try {
-      if (hasData) {
-        await deltaSync(eco, lastSynced!);
+      if (lastSynced && hasData) {
+        await deltaSync(eco, lastSynced);
       } else {
-        log(`${eco}: database mangler eller foreldet, synkroniserer...`);
+        log(hasData
+          ? `${eco}: bygger opp indeksen på nytt med full synk.`
+          : `${eco}: database mangler, synkroniserer...`);
         await fullSync(eco);
       }
     } catch (err: any) {
@@ -401,7 +507,10 @@ async function syncEcosystems(ecosystems: string[]): Promise<void> {
   await runConcurrent(tasks, concurrency);
 
   // Lagre databasen til disk én gang etter at alle synker er ferdige
+  log(`Lagrer database til disk...`);
+  const saveStart = Date.now();
   saveDb();
+  log(`Database lagret på ${formatDuration(Date.now() - saveStart)}. Total synk: ${formatDuration(Date.now() - syncStart)}.`);
 }
 
 // ---------------------------------------------------------------------------

@@ -6,10 +6,12 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node --test",
     "clean": "rimraf dist"
   },
   "dependencies": {
     "adm-zip": "^0.6.1",
+    "maven-artifact-version": "0.0.1",
     "sql.js": "^1.11.0",
     "semver": "^7.6.3"
   },

@@ -192,7 +192,7 @@ function extractXmlTag(xml, tagName) {
  *
  * Støttede linjeformater:
  *   groupId:artifactId:type:version:scope
- *   groupId:artifactId:type:version:classifier:scope
+ *   groupId:artifactId:type:classifier:version:scope
  *   [INFO]    groupId:artifactId:type:version:scope   (konsollog-format)
  *
  * Fordeler over parsePomXml:
@@ -214,20 +214,11 @@ function parseMvnDepList(raw) {
     const trimmed = line.trim().replace(/^\[INFO\]\s*/, "").trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
 
-    // Format: groupId:artifactId:type:version[:classifier]:scope
-    // Minimum 5 deler (uten klassifiserer); 6 deler med klassifiserer.
-    // Versjonen er alltid på indeks 3 i begge formater.
-    const parts = trimmed.split(":");
-    if (parts.length < 5) continue;
-
-    const groupId = parts[0].trim();
-    const artifactId = parts[1].trim();
-    const version = parts[3].trim();
-
-    // Hopp over linjer som ikke ser ut som Maven-koordinater
-    // (gruppeId og artifaktId skal ikke inneholde mellomrom)
-    if (!groupId || !artifactId || !version) continue;
-    if (/\s/.test(groupId) || /\s/.test(artifactId) || /\s/.test(version)) continue;
+    const coordinate = trimmed.match(
+      /^([^:\s]+):([^:\s]+):[^:\s]+:(?:[^:\s]+:)?([^:\s]+):(?:compile|provided|runtime|test|system|import)(?=[:\s]|$)/
+    );
+    if (!coordinate) continue;
+    const [, groupId, artifactId, version] = coordinate;
 
     const name = `${groupId}:${artifactId}`;
     const key = `${name}@${version}`;
@@ -584,20 +575,35 @@ async function queryOsvBatch(deps) {
 async function scanRepo(projectKey, repoSlug, request) {
   const files = await listAllFiles(projectKey, repoSlug, request);
 
-  let allDeps = [];
+  const allDeps = [];
+  const resolvedMavenDirs = new Set();
+  const seenMavenDeps = new Set();
 
   for (const def of DEP_FILE_DEFS) {
-    const match = files.find(
-      (f) => f === def.filename || f.endsWith("/" + def.filename)
-    );
-    if (!match) continue;
+    const matchesFile = (f) => f === def.filename || f.endsWith("/" + def.filename);
+    const isMaven = def.ecosystem === "Maven";
+    const matches = isMaven ? files.filter(matchesFile) : [files.find(matchesFile)].filter(Boolean);
 
-    try {
-      const raw = await fetchFileContent(projectKey, repoSlug, match, request, { paginate: true });
-      const deps = def.parse(raw);
-      allDeps = allDeps.concat(deps);
-    } catch {
-      // Feil ved lesing/parsing av enkelt fil — fortsett med neste
+    for (const match of matches) {
+      const directory = match.slice(0, -def.filename.length);
+      if (def.parse === parsePomXml && resolvedMavenDirs.has(directory)) continue;
+
+      try {
+        const raw = await fetchFileContent(projectKey, repoSlug, match, request, { paginate: true });
+        const deps = def.parse(raw);
+        if (def.parse === parseMvnDepList && deps.length > 0) resolvedMavenDirs.add(directory);
+
+        for (const dep of deps) {
+          if (isMaven) {
+            const key = `${dep.name}|${dep.version}`;
+            if (seenMavenDeps.has(key)) continue;
+            seenMavenDeps.add(key);
+          }
+          allDeps.push(dep);
+        }
+      } catch {
+        if (isMaven) console.error(`[depVulns] ${projectKey}/${repoSlug}: kunne ikke lese Maven-fila ${match}.`);
+      }
     }
   }
 
